@@ -1249,6 +1249,7 @@ cdef class RegressionCriterion(Criterion):
 
         self.n_missing = n_missing
         if n_missing == 0:
+            self.weighted_n_missing = 0.0
             return
 
         memset(&self.sum_missing[0], 0, self.n_outputs * sizeof(float64_t))

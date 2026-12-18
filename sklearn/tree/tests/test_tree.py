@@ -2403,6 +2403,71 @@ def test_min_sample_split_1_error(Tree):
         tree.fit(X, y)
 
 
+@pytest.mark.parametrize("Tree", [DecisionTreeClassifier, DecisionTreeRegressor])
+@pytest.mark.parametrize("max_leaf_nodes", [None, 2])
+@pytest.mark.parametrize("seed", [1, 2])
+def test_tpt_duration_routing(Tree, max_leaf_nodes, seed):
+    # Only the follow-up separates the four observed rows. The last two
+    # subjects have no follow-up and must form a separate duration leaf.
+    X = [[0, -2], [1, -2], [0, -1], [1, -1], [0, np.nan], [1, np.nan]]
+    model = Tree(
+        splitter="TpT",
+        features_group=[[0, 1]],
+        max_depth=1,
+        max_leaf_nodes=max_leaf_nodes,
+        random_state=seed,
+    )
+    model.fit(X, [0, 0, 1, 1, 1, 0], sample_weight=[1, 1, 1, 1, 2, 1])
+    tree = model.tree_
+    assert tree.feature[0] == 1
+    assert tree.n_duration_samples[0] == 2
+    assert tree.weighted_n_duration[0] == 3
+    assert_array_equal(tree.n_node_samples, [6, 2, 2])
+    assert_array_equal(model.apply(X), [1, 1, 2, 2, -1, -1])
+    if Tree is DecisionTreeClassifier:
+        scores = model.predict_proba(X)[:, 1]
+    else:
+        scores = model.predict(X)
+    assert_allclose(scores, [0, 0, 1, 1, 2 / 3, 2 / 3])
+
+
+@pytest.mark.parametrize("Tree", [DecisionTreeClassifier, DecisionTreeRegressor])
+def test_tpt_complete_split_has_no_duration_leaf(Tree):
+    # The winning baseline must not inherit the follow-up's duration weight.
+    X = [[0, 0], [1, 0], [0, 1], [1, 1], [0, np.nan], [1, np.nan]]
+    model = Tree(splitter="TpT", features_group=[[0, 1]], random_state=2)
+    model.fit(X, [0, 1, 0, 1, 0, 1])
+    assert model.tree_.feature[0] == 0
+    assert model.tree_.n_duration_samples[0] == 0
+    assert model.tree_.weighted_n_duration[0] == 0
+
+
+def test_tpt_leaf_budget_discards_proposed_duration_leaves():
+    # Both children could split on follow-up, but the root uses the budget.
+    X = [[0, 0], [0, 1], [0, np.nan], [1, 0], [1, 1], [1, np.nan]]
+    model = DecisionTreeClassifier(
+        splitter="TpT", features_group=[[0, 1]], max_leaf_nodes=2, random_state=1
+    )
+    model.fit(X, [0, 0, 1, 1, 1, 0])
+    assert_array_equal(model.apply(X), [1, 1, 1, 2, 2, 2])
+    assert_array_equal(model.tree_.n_duration_samples, 0)
+    assert_array_equal(model.tree_.weighted_n_duration, 0)
+    assert_array_equal(model.tree_.duration_value, 0)
+
+
+def test_tpt_duration_weight_does_not_count_towards_minimum_leaf_weight():
+    # The observed right child has weight 1, below the minimum of 2.
+    X = [[0, 0], [0, 0], [0, 1], [0, np.nan]]
+    model = DecisionTreeClassifier(
+        splitter="TpT",
+        features_group=[[0, 1]],
+        min_weight_fraction_leaf=0.4,
+        random_state=1,
+    )
+    model.fit(X, [0, 0, 1, 1], sample_weight=[1, 1, 1, 2])
+    assert model.tree_.node_count == 1
+
+
 @pytest.mark.parametrize("criterion", ["squared_error", "friedman_mse"])
 def test_missing_values_on_equal_nodes_no_missing(criterion):
     """Check missing values goes to correct node during predictions"""

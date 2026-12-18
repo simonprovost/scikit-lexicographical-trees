@@ -941,8 +941,8 @@ cdef inline int node_TpT_split(
     cdef intp_t f_j
     cdef intp_t p
     cdef intp_t p_prev
-    cdef intp_t left_span
-    cdef intp_t right_span
+    cdef intp_t end_observed
+    cdef float64_t left_weight, right_weight
 
     cdef intp_t wave_idx = -1
     cdef intp_t dt = 0
@@ -978,15 +978,11 @@ cdef inline int node_TpT_split(
         f_j += n_found_constants
         current_split.feature = features[f_j]
         partitioner.sort_samples_and_feature_values(current_split.feature)
-        criterion.init_missing(partitioner.n_missing)
-
-        if partitioner.n_missing >= (end - start):
+        end_observed = end - partitioner.n_missing
+        if end_observed - start < 2 * min_samples_leaf:
             continue
 
-        if (end - start - partitioner.n_missing) < splitter.min_samples_leaf * 2:
-            continue
-
-        if feature_values[end - 1] <= feature_values[start] + FEATURE_THRESHOLD:
+        if feature_values[end_observed - 1] <= feature_values[start] + FEATURE_THRESHOLD:
             features[f_j], features[n_total_constants] = features[n_total_constants], features[f_j]
             n_found_constants += 1
             n_total_constants += 1
@@ -995,91 +991,77 @@ cdef inline int node_TpT_split(
         f_i -= 1
         features[f_i], features[f_j] = features[f_j], features[f_i]
 
-        for search_idx in range(2 if partitioner.n_missing != 0 else 1):
-            criterion.missing_go_to_left = (search_idx == 1 and partitioner.n_missing != 0)
-            criterion.init_missing(partitioner.n_missing)
-            criterion.reset()
-            p_prev = start - 1
-            p = start
+        # TpT keeps absent visits at the end as a third, terminal branch.
+        # Neither ordinary child may count them towards its minimum size.
+        criterion.missing_go_to_left = False
+        criterion.init_missing(partitioner.n_missing)
+        criterion.reset()
+        p = start
+        while p < end_observed:
+            partitioner.next_p(&p_prev, &p)
+            if p - start < min_samples_leaf or end_observed - p < min_samples_leaf:
+                continue
 
-            while p < end:
-                partitioner.next_p(&p_prev, &p)
-                if p >= end:
-                    break
-
-                current_split.pos = p
-                current_split.n_missing = partitioner.n_missing
-
-                left_span = current_split.pos - start
-                right_span = end - current_split.pos
-                if partitioner.n_missing != 0:
-                    if criterion.missing_go_to_left:
-                        left_span -= partitioner.n_missing
-                    else:
-                        right_span -= partitioner.n_missing
-
-                if (left_span < splitter.min_samples_leaf or
-                        right_span < splitter.min_samples_leaf):
+            current_split.pos = p
+            current_split.n_missing = partitioner.n_missing
+            criterion.update(p)
+            if min_weight_leaf > 0:
+                criterion.tpt_effective_child_weights(&left_weight, &right_weight)
+                if left_weight < min_weight_leaf or right_weight < min_weight_leaf:
                     continue
 
-                if splitter.check_presplit_conditions(&current_split, partitioner.n_missing, criterion.missing_go_to_left) == 1:
-                    continue
+            criterion.children_impurity_three(&cand_impL, &cand_impR, &cand_impD)
+            if cand_impD == INFINITY or cand_impD == -INFINITY or isnan(cand_impD):
+                cand_impD = 0.0
+            current_gain = criterion.impurity_improvement_ternary(impurity, cand_impL, cand_impR, cand_impD)
 
-                criterion.update(current_split.pos)
+            wave_idx = -1
+            with gil:
+                if feature_index_map is not None:
+                    wave_idx = feature_index_map.get(current_split.feature, -1)
 
-                if splitter.check_postsplit_conditions() == 1:
-                    continue
+            if wave_idx >= 0 and wave_idx < node_tp:
+                continue
 
-                criterion.children_impurity_three(&cand_impL, &cand_impR, &cand_impD)
-                if cand_impD == INFINITY or cand_impD == -INFINITY or isnan(cand_impD):
-                    cand_impD = 0.0
-                current_gain = criterion.impurity_improvement_ternary(impurity, cand_impL, cand_impR, cand_impD)
+            if wave_idx >= 0:
+                dt = wave_idx - node_tp
+                penalized_improvement = current_gain * exp(-threshold_gain * dt)
+            else:
+                dt = 0
+                penalized_improvement = current_gain
 
-                wave_idx = -1
-                with gil:
-                    if feature_index_map is not None:
-                        wave_idx = feature_index_map.get(current_split.feature, -1)
+            if penalized_improvement > best_penalized_gain:
+                best_penalized_gain = penalized_improvement
+                current_split.threshold = (feature_values[p_prev] / 2.0 + feature_values[p] / 2.0)
+                if (current_split.threshold == feature_values[p] or
+                        current_split.threshold == INFINITY or
+                        current_split.threshold == -INFINITY):
+                    current_split.threshold = feature_values[p_prev]
+                best_split = current_split
+                best_split.split_time_index = wave_idx
+                best_split.missing_go_to_left = criterion.missing_go_to_left
+                best_split.impurity_left = cand_impL
+                best_split.impurity_right = cand_impR
+                best_split.impurity_duration = cand_impD
+                best_split.improvement = current_gain
 
-                if wave_idx >= 0 and wave_idx < node_tp:
-                    continue
-
-                if wave_idx >= 0:
-                    dt = wave_idx - node_tp
-                    penalized_improvement = current_gain * exp(-threshold_gain * dt)
-                else:
-                    dt = 0
-                    penalized_improvement = current_gain
-
-                if penalized_improvement > best_penalized_gain:
-                    best_penalized_gain = penalized_improvement
-                    current_split.threshold = (feature_values[p_prev] / 2.0 + feature_values[p] / 2.0)
-                    if (current_split.threshold == feature_values[p] or
-                            current_split.threshold == INFINITY or
-                            current_split.threshold == -INFINITY):
-                        current_split.threshold = feature_values[p_prev]
-                    best_split = current_split
-                    best_split.split_time_index = wave_idx
-                    best_split.missing_go_to_left = criterion.missing_go_to_left
-                    best_split.impurity_left = cand_impL
-                    best_split.impurity_right = cand_impR
-                    best_split.impurity_duration = cand_impD
-                    best_split.improvement = current_gain
-
-                    if best_split.split_time_index < 0:
-                        best_split.split_time_index = node_tp
+                if best_split.split_time_index < 0:
+                    best_split.split_time_index = node_tp
 
     if best_penalized_gain == -INFINITY or best_split.pos >= end:
         with gil:
             splitter.last_best_gain = -INFINITY
         return 1
 
-    partitioner.partition_samples_final(
-        best_split.pos,
-        best_split.threshold,
-        best_split.feature,
-        best_split.n_missing
-    )
-
+    # The last feature scanned may have a different set of absent visits.
+    # Restore the winning partition before computing its duration statistics.
+    if best_split.n_missing:
+        partitioner.sort_samples_and_feature_values(best_split.feature)
+    else:
+        partitioner.partition_samples_final(
+            best_split.pos, best_split.threshold, best_split.feature, 0
+        )
+    criterion.init_missing(best_split.n_missing)
     criterion.reset()
     criterion.update(best_split.pos)
 
@@ -2196,11 +2178,10 @@ cdef class TpTSplitter(Splitter):
 
     Notes
     -----
-    This Phase-1 TpT implementation currently assumes fully observed input
-    features during split search. Missing-value routing / duration-branch
-    handling is not yet supported for production use in this splitter.
+    A trailing NaN denotes an absent visit and ends the subject's path in
+    a duration leaf. Missing measurements within a visit are not supported.
 
-    TpT wrappers therefore force ``monotonic_cst=None`` and the TpT split
+    TpT wrappers force ``monotonic_cst=None`` and the TpT split
     search should be treated as incompatible with monotonic constraints for
     now.
     """
