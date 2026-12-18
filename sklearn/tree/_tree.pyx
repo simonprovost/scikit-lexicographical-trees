@@ -1142,6 +1142,15 @@ cdef class BestFirstTreeBuilder(TreeBuilder):
                     node.feature = _TREE_UNDEFINED
                     node.threshold = _TREE_UNDEFINED
 
+                    # A queued TpT split can lose its place when the leaf
+                    # budget is exhausted. Its duration branch is unused.
+                    if splitter.use_penalized_stop_gain:
+                        node.n_duration_samples = 0
+                        node.weighted_n_duration = 0.0
+                        node.impurity_duration = INFINITY
+                        memset(tree.value_duration + record.node_id * tree.value_stride,
+                               0, tree.value_stride * sizeof(float64_t))
+
                     if store_leaf_values:
                         # copy leaf values to leaf_values array
                         splitter.node_samples(tree.value_samples[record.node_id])
